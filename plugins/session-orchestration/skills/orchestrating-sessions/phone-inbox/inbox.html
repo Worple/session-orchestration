@@ -220,13 +220,13 @@ function payloadFor(root, ask, option, fp, at) {
     return t.trim() || 'Phone'
   }
 
-  // `fresh`: the key was made just now, by the Pair button. Only such a key's code is ever shown (wait view and header): a key found stored
-  // may have been put there by a changed page of this origin.
+  // `fresh`: the key was made just now, by the Pair button. Only such a key's code is ever shown (wait view and
+  // header): a key found stored may have been put there by a changed page of this origin.
   async function begin(rec, fresh) {
     teardown()
     keyRec = rec
-    keyFresh = fresh === true
     const id = await identify(rec)
+    keyFresh = fresh === true
     pub = id.pub; fp = id.fp; code = id.code
     // First read of every load: time-limit it from the moment of subscribing; never reload.
     devTimer = setTimeout(() => {

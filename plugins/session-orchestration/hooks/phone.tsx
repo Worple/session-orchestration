@@ -374,8 +374,9 @@ const isPageError = (e: string) => e.startsWith(CANT_CHECK) || e.startsWith("The
 
 // A whole collection, read unordered, a page of 1000 at a time (an ordered query is one page, and a writer picks its own
 // createdAt): the structured id and version of every document, and the documents whose text line could be read.
-// `unreadable`, when given, is the error for a page whose documents were not all read. Errors: a read that failed,
-// more than 10 pages, a result of another shape.
+// `unreadable`, when given, is the error for a page whose documents were not all read. Without it a document with no
+// id is an error; with it, such a document is skipped and the per-page count check catches it. Errors: a read that
+// failed, more than 10 pages, a result of another shape.
 const CLEAR_PAGE = 1000
 const CLEAR_PAGES = 10
 async function listAll($: EngineInterface, url: string, collection: string, unreadable?: string): Promise<{ error: string } | { listed: { id: string; version: number | undefined }[]; docs: Doc[] }> {
@@ -392,7 +393,7 @@ async function listAll($: EngineInterface, url: string, collection: string, unre
     for (const s of structured) {
       const d = asObject(s)
       if (!str(d.id)) {
-        if (unreadable === undefined) return { error: 'a device document has no id' }
+        if (unreadable === undefined) return { error: `a document of ${collection} has no id` }
         continue // the count check below names it
       }
       listed.push({ id: d.id, version: typeof d.version === 'number' ? d.version : undefined })

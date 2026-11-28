@@ -95,8 +95,8 @@ When `phone_setup` accepts a new version or URL, it first refuses every answer s
 Each phone then shows Pair again and makes a new key, so a key that a changed page stored on the phone can't be paired
 later, and a key paired through an old page isn't trusted on the new one. If it can't clear the waiting answers, it
 refuses with `Couldn't clear the phone's pending answers (<why>): call phone_setup again.`. If it can't list the phone
-keys, it refuses with `Couldn't reject the old phone keys (<why>): call phone_setup again.`. When it returns the first text,
-the waiting answers were already refused `page changed`. When it returns the second, nothing is stored.
+keys, it refuses with `Couldn't reject the old phone keys (<why>): call phone_setup again.`. Nothing is stored when it
+returns either text. With the second, the waiting answers were already refused `page changed`.
 
 If the page can't be read back during a sweep, waiting answers are left untouched and the Phone line shows `can't
 check the phone page: <why>`.
