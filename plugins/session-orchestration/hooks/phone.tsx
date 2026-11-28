@@ -372,14 +372,13 @@ const pageError = (v: PageVerdict, url: string) =>
   v.kind === 'mismatch' ? refusalText(url) : v.kind === 'unreadable' ? `${CANT_CHECK}: ${v.why}` : undefined
 const isPageError = (e: string) => e.startsWith(CANT_CHECK) || e.startsWith("The page at ")
 
-// Every unhandled answer row on the page, of every root (the pin is the account's, so are the rows it vouched for),
-// refused `page changed` (versioned writes only). The whole collection is read, unordered, a page of 1000 at a time
-// (an ordered query is one page, and a writer picks its own createdAt). Returns why it could not (a read or write that
-// failed, a row it could not read, more than 10 pages, no ArtifactData), else undefined. A version refusal is another
-// session having taken the row.
+// A whole collection, read unordered, a page of 1000 at a time (an ordered query is one page, and a writer picks its own
+// createdAt): the structured id and version of every document, and the documents whose text line could be read.
+// `unreadable`, when given, is the error for a page whose documents were not all read. Errors: a read that failed,
+// more than 10 pages, a result of another shape.
 const CLEAR_PAGE = 1000
 const CLEAR_PAGES = 10
-async function listAll($: EngineInterface, url: string, collection: string): Promise<{ error: string } | { listed: { id: string; version: number | undefined }[]; docs: Doc[] }> {
+async function listAll($: EngineInterface, url: string, collection: string, unreadable?: string): Promise<{ error: string } | { listed: { id: string; version: number | undefined }[]; docs: Doc[] }> {
   const listed: { id: string; version: number | undefined }[] = []
   const docs: Doc[] = []
   let cursor: string | undefined
@@ -392,10 +391,15 @@ async function listAll($: EngineInterface, url: string, collection: string): Pro
     if (!Array.isArray(structured)) return { error: `the ${collection} could not be read` }
     for (const s of structured) {
       const d = asObject(s)
-      if (!str(d.id)) return { error: `a ${collection} document has no id` }
+      if (!str(d.id)) {
+        if (unreadable === undefined) return { error: 'a device document has no id' }
+        continue // the count check below names it
+      }
       listed.push({ id: d.id, version: typeof d.version === 'number' ? d.version : undefined })
     }
-    docs.push(...dbDocs(q))
+    const read = dbDocs(q)
+    if (unreadable !== undefined && read.length !== structured.length) return { error: unreadable }
+    docs.push(...read)
     const next = readResult.next_cursor ?? q.result.next_cursor
     if (next === undefined || next === null || next === '') break
     if (!filled(next)) return { error: `the ${collection} could not be read` }
@@ -403,11 +407,14 @@ async function listAll($: EngineInterface, url: string, collection: string): Pro
   }
   return { listed, docs }
 }
+// Every unhandled answer row on the page, of every root (the pin is the account's, so are the rows it vouched for),
+// refused `page changed` (versioned writes only). Returns why it could not (a read or write that failed, a row it could
+// not read, more than 10 pages, no ArtifactData), else undefined. A version refusal is another session having taken the
+// row.
 async function refuseOpenRows($: EngineInterface, url: string): Promise<string | undefined> {
   try {
-    const got = await listAll($, url, 'answers')
+    const got = await listAll($, url, 'answers', 'some answer rows could not be read')
     if ('error' in got) return got.error
-    if (got.docs.length !== got.listed.length) return 'some answer rows could not be read'
     for (const d of got.docs) {
       if (d.data.result !== undefined || typeof d.data.createdAt !== 'number') continue
       if (d.version === undefined) return 'an answer row has no version'

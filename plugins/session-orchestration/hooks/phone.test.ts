@@ -1386,7 +1386,7 @@ test('the Phone line shows the time as the board does, in local time', async ($,
 })
 
 // Follow-up B: a moved page pin rejects every phone key the page database holds.
-type DevOpts = { docs: DevDoc[]; pageSize?: number; failList?: boolean; failUpdate?: boolean }
+type DevOpts = { docs: DevDoc[]; pageSize?: number; failList?: boolean; failUpdate?: boolean; noText?: string[] } // noText: ids whose text line the list result lacks
 const devHarness = ($: Env, on: On, o: DevOpts) => {
   const clock = mock.clock(on, { now: T0 })
   mock.env(on, { HOME: '/h' })
@@ -1413,6 +1413,7 @@ const devHarness = ($: Env, on: On, o: DevOpts) => {
       const from = Number(q.cursor ?? 0)
       const page = dbRead('list', 'devices', o.docs.slice(from, from + size))
       if (from + size < o.docs.length) (page.result.db_read as Record<string, unknown>).next_cursor = String(from + size)
+      for (const id of o.noText ?? []) page.text = page.text.split('\n').filter(l => !l.startsWith(`{"id":"${id}"`)).join('\n')
       return page as never
     }
     if (c.action === 'query') return queried(o.docs) as never
@@ -1521,6 +1522,22 @@ test('a request recreated after the move with a rejected fp is never listed, and
   const ups = deviceUpdates(h.calls).slice(before)
   expect(ups).toHaveLength(1)
   expect(ups[0]).toMatchObject({ doc_id: FP, if_version: 7, data: { state: 'rejected' } })
+  await settle()
+})
+
+test('a device doc whose text line cannot be read is still rejected on a moved pin', async ($, on) => {
+  const o: DevOpts = { docs: [] }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  await h.setup()
+  o.docs = [dev('fpB', {}, 1), dev('ghost', {}, 2)]
+  o.noText = ['ghost'] // the structured list still names it
+  PAGE.ver = 'ver-2'
+  const before = h.calls.length
+  expect(await h.setup()).toBe(MOVED)
+  expect(h.kv.get('phone.rejected')).toEqual(['fpB', 'ghost'])
+  expect(deviceUpdates(h.calls.slice(before)).map(c => [c.doc_id, c.if_version])).toEqual([['fpB', 1], ['ghost', 2]])
+  await settle()
 })
 
 test('rejected wins over paired', async ($, on) => {

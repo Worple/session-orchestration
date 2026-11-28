@@ -171,6 +171,7 @@ function payloadFor(root, ask, option, fp, at) {
     for (const v of ['msg', 'pair', 'wait', 'inbox']) $('v-' + v).hidden = v !== name
   }
   function showMsg(text, pairAgain) {
+    $('me').textContent = ''
     $('msg').textContent = text
     $('msg-pair').hidden = !pairAgain
     show('msg')
@@ -219,7 +220,7 @@ function payloadFor(root, ask, option, fp, at) {
     return t.trim() || 'Phone'
   }
 
-  // `fresh`: the key was made just now, by the Pair button. Only such a key's code is ever shown: a key found stored
+  // `fresh`: the key was made just now, by the Pair button. Only such a key's code is ever shown (wait view and header): a key found stored
   // may have been put there by a changed page of this origin.
   async function begin(rec, fresh) {
     teardown()
@@ -246,12 +247,13 @@ function payloadFor(root, ask, option, fp, at) {
     if (!snap.exists) { stopInbox(); $('me').textContent = ''; return showPair() }
     const d = snap.data() || {}
     if (d.state === 'paired') {
-      $('me').textContent = 'This phone: ' + code
+      $('me').textContent = keyFresh ? 'This phone: ' + code : 'This phone is paired'
       startInbox()
       show('inbox')
       return render()
     }
     stopInbox()
+    $('me').textContent = ''
     if (d.state === 'rejected') return showMsg('This phone’s key is no longer accepted: the coordinator declined it, or the page was updated. Pair again to make a new key.', true)
     const age = Date.now() - Number(d.createdAt || 0)
     if (age > PAIR_MAX_AGE_MS) return showMsg('This pairing request expired', true)
