@@ -135,7 +135,7 @@ function payloadFor(root, ask, option, fp, at) {
   const clock = ms => (Number.isFinite(ms) ? new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '')
   const enc = new TextEncoder()
 
-  let db = null, keyRec = null, fp = '', code = '', pub = null
+  let db = null, keyRec = null, keyFresh = false, fp = '', code = '', pub = null
   let unsubDevice = null, unsubCoords = null, unsubAnswers = null
   let expiryTimer = null, loadTimer = null, devTimer = null, lastSnap = null
   let inboxOn = false, coordsLoaded = false
@@ -219,9 +219,12 @@ function payloadFor(root, ask, option, fp, at) {
     return t.trim() || 'Phone'
   }
 
-  async function begin(rec) {
+  // `fresh`: the key was made just now, by the Pair button. Only such a key's code is ever shown: a key found stored
+  // may have been put there by a changed page of this origin.
+  async function begin(rec, fresh) {
     teardown()
     keyRec = rec
+    keyFresh = fresh === true
     const id = await identify(rec)
     pub = id.pub; fp = id.fp; code = id.code
     // First read of every load: time-limit it from the moment of subscribing; never reload.
@@ -249,9 +252,10 @@ function payloadFor(root, ask, option, fp, at) {
       return render()
     }
     stopInbox()
-    if (d.state === 'rejected') return showMsg('The coordinator did not approve this phone.', true)
+    if (d.state === 'rejected') return showMsg('This phone’s key is no longer accepted: the coordinator declined it, or the page was updated. Pair again to make a new key.', true)
     const age = Date.now() - Number(d.createdAt || 0)
     if (age > PAIR_MAX_AGE_MS) return showMsg('This pairing request expired', true)
+    if (!keyFresh) return showMsg('This pairing was not finished. Pair again to start over with a new key.', true)
     $('code').textContent = code
     show('wait')
     expiryTimer = setTimeout(() => onDevice(lastSnap), PAIR_MAX_AGE_MS - age + 500)
@@ -403,7 +407,7 @@ function payloadFor(root, ask, option, fp, at) {
         try { await delKey() } catch (e2) {}
         throw e
       }
-      await begin(rec)
+      await begin(rec, true)
     } catch (e) {
       $('pair-err').textContent = 'Could not pair this phone: ' + errName(e)
       $('pair').disabled = false
@@ -426,7 +430,7 @@ function payloadFor(root, ask, option, fp, at) {
     let rec
     try { rec = await getKey() } catch (e) { return showMsg('Could not read this phone’s key (' + errName(e) + ').') }
     if (!rec || !rec.privateKey || !rec.publicKey) return showPair()
-    try { await begin(rec) } catch (e) { showMsg('Could not use this phone’s key (' + errName(e) + ').', true) }
+    try { await begin(rec, false) } catch (e) { showMsg('Could not use this phone’s key (' + errName(e) + ').', true) }
   }
   start()
 })()

@@ -39,7 +39,8 @@ current turn ends. So an answer reaches the coordinator within about a minute, p
 ## Pairing
 
 1. On the phone, tap "Pair this phone" (give it a name, default `Phone`). The phone makes a key that never leaves it
-   and shows a code `XXXX-XXXX-XXXX-XXXX`.
+   and shows a code `XXXX-XXXX-XXXX-XXXX`. The phone shows a code only right after you tap Pair. A page reopened with
+   an unfinished request asks you to Pair again, with a new key.
 2. Within a minute the coordinator pane's Phone section shows `Pair phone "<label>" XXXX-XXXX-XXXX-XXXX? Pair only if
    your phone shows this code.` with Pair and Reject. Pair only if the codes match.
 3. A request not approved within 10 minutes expires, and the phone offers Pair again. If you Reject, the phone offers
@@ -71,7 +72,8 @@ question changed), `not an option`, `already answered`, `not delivered: <why>`, 
 After a plugin update the coordinator calls `phone_setup` first. If the published page is still the plugin's current
 `inbox.html`, nothing more is needed. Only if it refuses does the coordinator republish `inbox.html` over the old
 page (same URL) and call `phone_setup` again. Every republish, including one after a plugin update, makes
-`phone_setup` unpair every phone (see "The page check"), so each phone pairs again. That was tested in the claude.ai
+`phone_setup` unpair every phone (see "The page check"), so each phone taps Pair again and approves its new code in
+the pane. That was tested in the claude.ai
 app on one Android phone; other browsers and iOS are untested. After a republish, close the phone page and open it
 again.
 
@@ -88,10 +90,12 @@ even an identical republish. While the page counts as changed:
   (phone-inbox.md), then call phone_setup again.`
 
 When `phone_setup` accepts a new version or URL, it first refuses every answer still waiting, for every project, with
-`page changed`. Then it unpairs every phone, so a signature made while the page was different (the signer picks the
-time it carries) can't be used later, and a key paired through an old page isn't trusted on the new one. Every phone
-pairs again. If it can't clear the waiting answers, it refuses with `Couldn't clear the phone's pending answers
-(<why>): call phone_setup again.` and changes nothing.
+`page changed`. Then it rejects every phone key in the page database, whatever its state, and clears the paired list.
+Each phone then shows Pair again and makes a new key, so a key that a changed page stored on the phone can't be paired
+later, and a key paired through an old page isn't trusted on the new one. If it can't clear the waiting answers, it
+refuses with `Couldn't clear the phone's pending answers (<why>): call phone_setup again.`. If it can't list the phone
+keys, it refuses with `Couldn't reject the old phone keys (<why>): call phone_setup again.`. Nothing changes when it
+returns either text.
 
 If the page can't be read back during a sweep, waiting answers are left untouched and the Phone line shows `can't
 check the phone page: <why>`.
@@ -109,7 +113,8 @@ Activity on the phone is one short line per session (name, state, what it's doin
 - Pairing is the trust step: only your Pair press in the pane trusts a device, and only if the codes match.
 - Page integrity: `phone_setup` and every sweep with answers to handle check the published page (see "The page
   check"). If a session republished the page with other code (which could make the phone sign things while the page
-  is open), its answers are refused `page changed`, new pairing is blocked and the pane warns.
+  is open), its answers are refused `page changed`, new pairing is blocked and the pane warns. A key that a changed
+  page stored on the phone is rejected when the page is accepted again.
 
 It does not protect against:
 

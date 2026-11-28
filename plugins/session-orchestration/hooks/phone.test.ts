@@ -204,6 +204,8 @@ const harness = ($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters<Pa
   on('tool.call', { tool: 'ArtifactData' }, async (_, e) => {
     // phone_setup refuses the open answer rows of a new page first: that query is not what these tests count.
     if ((e as unknown as Call).collection === 'answers' && ['query', 'list'].includes(String((e as unknown as Call).action))) return dbRead('query', 'answers', []) as never
+    // ... and of the phone keys the page database holds (it rejects them all): none here either.
+    if ((e as unknown as Call).collection === 'devices' && (e as unknown as Call).action === 'list') return dbRead('list', 'devices', []) as never
     calls.push(e as unknown as Call)
     return answer(e as unknown as Call, calls.length) as never
   })
@@ -1124,7 +1126,9 @@ test('a page with a fake ending followed by more is not taken for the plugin pag
 })
 
 test('the answers are read from the page after their own query, not under the devices read', async ($, on) => {
-  const h = await ansHarness($, on, { paired: false, devices: [dev(FP, {}, 1)] })
+  const o: Opts = { paired: false }
+  const h = await ansHarness($, on, o)
+  o.devices = [dev(FP, {}, 1)] // listed after the page was accepted: the first acceptance would have rejected it
   PAGE.seq = []
   h.add('r1')
   await h.go()
@@ -1266,7 +1270,7 @@ test('the clearing pages past 1000 rows', async ($, on) => {
   PAGE.ver = 'ver-2'
   const before = h.calls.length
   expect(String((await $.tool.call({ tool: `${TOOL}phone_setup`, url: URL1 })).result)).toMatch(/^Phone inbox set/)
-  const lists = h.calls.slice(before).filter(c => c.action === 'list')
+  const lists = h.calls.slice(before).filter(c => c.action === 'list' && c.collection === 'answers')
   expect(lists).toHaveLength(3)
   expect(lists.map(c => (c.query as { cursor?: string }).cursor)).toEqual([undefined, '1000', '2000'])
   expect([...h.rows.values()].every(r => r.data.result === 'refused')).toBe(true)
@@ -1378,5 +1382,193 @@ test('the Phone line shows the time as the board does, in local time', async ($,
   h.add('r1')
   await h.go()
   expect(await statusLine($)).toContain(`${new Date(NOW).toTimeString().slice(0, 5)} `)
+  await settle()
+})
+
+// Follow-up B: a moved page pin rejects every phone key the page database holds.
+type DevOpts = { docs: DevDoc[]; pageSize?: number; failList?: boolean; failUpdate?: boolean }
+const devHarness = ($: Env, on: On, o: DevOpts) => {
+  const clock = mock.clock(on, { now: T0 })
+  mock.env(on, { HOME: '/h' })
+  const kv = new Map<string, unknown>()
+  const hooks = { onPageGet: undefined as (() => void) | undefined }
+  on('store.get', async (_, e) => {
+    if (e.key === 'phone.page') hooks.onPageGet?.()
+    return { value: kv.get(e.key) }
+  })
+  const writes: string[] = [] // the plugin's store writes, in order
+  on('store.set', async (_, e) => { writes.push(e.key); kv.set(e.key, e.value); return { value: undefined } })
+  on('store.delete', async (_, e) => { kv.delete(e.key); return { value: undefined } })
+  on('session.id', async () => ({ value: 'sess-p' }))
+  on('ui.status', async () => ({ value: undefined }))
+  const calls: Call[] = []
+  on('tool.call', { tool: 'ArtifactData' }, async (_, e) => {
+    const c = e as unknown as Call
+    if (c.collection === 'answers' && ['query', 'list'].includes(String(c.action))) return dbRead('query', 'answers', []) as never
+    calls.push(c)
+    if (c.collection === 'devices' && c.action === 'list') {
+      if (o.failList) return { result: 'Error: db read failed (boom)', text: 'Error: db read failed (boom)', isError: true } as never
+      const q = (c.query ?? {}) as { cursor?: string }
+      const size = o.pageSize ?? 1000
+      const from = Number(q.cursor ?? 0)
+      const page = dbRead('list', 'devices', o.docs.slice(from, from + size))
+      if (from + size < o.docs.length) (page.result.db_read as Record<string, unknown>).next_cursor = String(from + size)
+      return page as never
+    }
+    if (c.action === 'query') return queried(o.docs) as never
+    if (c.action === 'update') {
+      if (o.failUpdate) return { result: 'Error: db write failed (boom)', text: 'Error: db write failed (boom)', isError: true } as never
+      return updated(calls.length) as never
+    }
+    return written(calls.length) as never
+  })
+  on('process.run', async (_, e) => ({ value: { exitCode: 0, stdout: e.argv.includes('--root') ? ROOT : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  fakePage(on)
+  on('fs.write', async () => ({ value: undefined }))
+  on('ui.open', async () => ({ value: { isPlaced: true } }))
+  const setup = async () => String((await $.tool.call({ tool: `${TOOL}phone_setup`, url: URL1 })).result)
+  return { calls, clock, kv, hooks, setup, writes }
+}
+const MOVED = `Phone inbox set. The page changed, so every phone pairs again: open ${URL1} on the phone (close and reopen it if it is open), tap Pair again, and approve its new code in the pane.`
+const PAIRED_FP = { [FP]: { jwk: JWK, label: 'Pixel', code: CODE, pairedAt: 1 } }
+const deviceUpdates = (calls: Call[]) => calls.filter(c => c.collection === 'devices' && c.action === 'update')
+
+test('a moved pin rejects every device doc: their ids join phone.rejected and each doc is marked rejected', async ($, on) => {
+  const o: DevOpts = { docs: [], pageSize: 3 }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  expect(await h.setup()).toMatch(/^Phone inbox set: open /)
+  o.docs = [dev(FP, { state: 'paired' }, 3), dev('fpB', {}, 1), dev('fpC', { state: 'rejected' }, 2), dev('fpD', {}, 5)]
+  h.kv.set('phone.devices', PAIRED_FP)
+  h.kv.set('phone.rejected', ['fpC'])
+  PAGE.ver = 'ver-2'
+  h.writes.length = 0
+  const before = h.calls.length
+  expect(await h.setup()).toBe(MOVED)
+  expect(h.kv.get('phone.rejected')).toEqual(['fpC', FP, 'fpB', 'fpD'])
+  expect(h.kv.get('phone.devices')).toEqual({})
+  expect(h.writes.indexOf('phone.rejected')).toBeLessThan(h.writes.indexOf('phone.devices'))
+  expect(h.writes.indexOf('phone.devices')).toBeLessThan(h.writes.indexOf('phone.page'))
+  const lists = h.calls.slice(before).filter(c => c.collection === 'devices' && c.action === 'list')
+  expect(lists.map(c => c.query)).toEqual([{ limit: 1000 }, { limit: 1000, cursor: '3' }])
+  const ups = deviceUpdates(h.calls.slice(before))
+  expect(ups.map(c => [c.doc_id, c.if_version, (c.data as { state: string }).state])).toEqual([[FP, 3, 'rejected'], ['fpB', 1, 'rejected'], ['fpD', 5, 'rejected']])
+  expect(ups.every(c => typeof (c.data as { stateAt: unknown }).stateAt === 'number')).toBe(true)
+  await settle()
+})
+
+test('the same pin again rejects nothing', async ($, on) => {
+  const o: DevOpts = { docs: [] }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  await h.setup()
+  o.docs = [dev(FP, { state: 'paired' }, 3), dev('fpB', {}, 1)]
+  h.kv.set('phone.devices', PAIRED_FP)
+  h.kv.set('phone.rejected', ['old'])
+  const before = h.calls.length
+  expect(await h.setup()).toMatch(/^Phone inbox set: open /)
+  expect(h.kv.get('phone.rejected')).toEqual(['old'])
+  expect(h.kv.get('phone.devices')).toEqual(PAIRED_FP)
+  expect(h.calls.slice(before).filter(c => c.collection === 'devices')).toEqual([])
+  await settle()
+})
+
+test("a moved pin whose devices can't be listed stores nothing", async ($, on) => {
+  const o: DevOpts = { docs: [] }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  await h.setup()
+  h.kv.set('phone.devices', PAIRED_FP)
+  h.kv.set('phone.rejected', ['old'])
+  const before = new Map(h.kv)
+  PAGE.ver = 'ver-2'
+  o.failList = true
+  expect(await h.setup()).toBe("Couldn't reject the old phone keys (Error: db read failed (boom)): call phone_setup again.")
+  for (const k of ['phone.page', 'phone.url', 'phone.devices', 'phone.rejected']) expect(h.kv.get(k)).toEqual(before.get(k))
+  expect(h.kv.get('phone.page')).toMatchObject({ ver: 'ver-1' })
+  await settle()
+})
+
+test('the first acceptance rejects the docs already there; a failed listing there is best effort', async ($, on) => {
+  const o: DevOpts = { docs: [dev('fpB', {}, 1), dev('fpC', { state: 'paired' }, 2)], failList: true }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  expect(await h.setup()).toMatch(/^Phone inbox set: open /)
+  expect(h.kv.get('phone.page')).toMatchObject({ ver: 'ver-1' })
+  expect(h.kv.get('phone.rejected')).toBeUndefined()
+  h.kv.delete('phone.page') // no pin again
+  o.failList = false
+  expect(await h.setup()).toBe(MOVED)
+  expect(h.kv.get('phone.rejected')).toEqual(['fpB', 'fpC'])
+  expect(deviceUpdates(h.calls).map(c => [c.doc_id, c.if_version])).toEqual([['fpB', 1], ['fpC', 2]])
+  await settle()
+})
+
+test('a request recreated after the move with a rejected fp is never listed, and heals to rejected', async ($, on) => {
+  const o: DevOpts = { docs: [] }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  await h.setup()
+  o.docs = [dev(FP, { state: 'paired' }, 3)]
+  PAGE.ver = 'ver-2'
+  expect(await h.setup()).toBe(MOVED)
+  o.docs = [dev(FP, {}, 7)] // the page restored, a local session leaves a fresh pending request for the same key
+  const before = deviceUpdates(h.calls).length
+  await sweepOnce(h as never)
+  const ui = await mountPane($)
+  expect(await shown(ui, `phone-pair-${FP}`)).toBe(false)
+  await ui.unmount()
+  const ups = deviceUpdates(h.calls).slice(before)
+  expect(ups).toHaveLength(1)
+  expect(ups[0]).toMatchObject({ doc_id: FP, if_version: 7, data: { state: 'rejected' } })
+})
+
+test('rejected wins over paired', async ($, on) => {
+  const h = await ansHarness($, on, { devices: [dev(FP, { state: 'paired' }, 1)] })
+  h.kv.set('phone.rejected', [FP]) // also in phone.devices: a press racing phone_setup wrote it back
+  h.add('r1')
+  expect(await h.go()).toBe(`Phone: 0 delivered, 1 refused (unpaired device)${TAIL}`)
+  expect(h.verifies).toEqual([])
+  const ui = await mountPane($)
+  expect(await shown(ui, `phone-unpair-${FP}`)).toBe(false)
+  await ui.unmount()
+  const heal = h.calls.filter(c => c.collection === 'devices' && c.action === 'update')
+  expect(heal.length).toBeGreaterThan(0)
+  expect(heal[0]).toMatchObject({ doc_id: FP, data: { state: 'rejected' } })
+  await settle()
+})
+
+test('a Pair press for an fp rejected meanwhile stores nothing', async ($, on) => {
+  const o: DevOpts = { docs: [] }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  await h.setup()
+  o.docs = [dev(FP, {}, 4)] // the request comes after the page was accepted
+  await sweepOnce(h as never)
+  const ui = await mountPane($)
+  expect(await shown(ui, `phone-pair-${FP}`)).toBe(true)
+  h.hooks.onPageGet = () => h.kv.set('phone.rejected', [FP]) // rejected while the press reads the page
+  await ui.press({ key: `phone-pair-${FP}` })
+  await settle()
+  expect(h.kv.get('phone.devices')).toBeUndefined()
+  expect(deviceUpdates(h.calls)).toEqual([])
+  expect(await shown(ui, `phone-pair-${FP}`)).toBe(false)
+  expect(await shown(ui, `phone-unpair-${FP}`)).toBe(false)
+  await ui.unmount()
+})
+
+test("a failed rejected mark doesn't block the move; the Phone line shows it", async ($, on) => {
+  const o: DevOpts = { docs: [] }
+  const h = devHarness($, on, o)
+  await $.tool.call({ tool: `${TOOL}open_pane` })
+  await h.setup()
+  o.docs = [dev(FP, { state: 'paired' }, 3), dev('fpB', {}, 1)]
+  PAGE.ver = 'ver-2'
+  o.failUpdate = true
+  expect(await h.setup()).toBe(MOVED)
+  expect(h.kv.get('phone.page')).toMatchObject({ ver: 'ver-2' })
+  expect(h.kv.get('phone.rejected')).toEqual([FP, 'fpB'])
+  expect(deviceUpdates(h.calls)).toHaveLength(2)
+  expect(await statusLine($)).toContain('phone devices failed: Error: db write failed (boom)')
   await settle()
 })

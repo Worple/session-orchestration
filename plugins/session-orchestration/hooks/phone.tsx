@@ -379,26 +379,36 @@ const isPageError = (e: string) => e.startsWith(CANT_CHECK) || e.startsWith("The
 // session having taken the row.
 const CLEAR_PAGE = 1000
 const CLEAR_PAGES = 10
+async function listAll($: EngineInterface, url: string, collection: string): Promise<{ error: string } | { listed: { id: string; version: number | undefined }[]; docs: Doc[] }> {
+  const listed: { id: string; version: number | undefined }[] = []
+  const docs: Doc[] = []
+  let cursor: string | undefined
+  for (let page = 0; ; page++) {
+    if (page === CLEAR_PAGES) return { error: 'too many rows' }
+    const q = await artifactData($, url, { action: 'list', collection, query: { limit: CLEAR_PAGE, ...(cursor !== undefined ? { cursor } : {}) } })
+    if (q.error) return { error: q.error }
+    const readResult = asObject(q.result.db_read)
+    const structured = readResult.docs
+    if (!Array.isArray(structured)) return { error: `the ${collection} could not be read` }
+    for (const s of structured) {
+      const d = asObject(s)
+      if (!str(d.id)) return { error: `a ${collection} document has no id` }
+      listed.push({ id: d.id, version: typeof d.version === 'number' ? d.version : undefined })
+    }
+    docs.push(...dbDocs(q))
+    const next = readResult.next_cursor ?? q.result.next_cursor
+    if (next === undefined || next === null || next === '') break
+    if (!filled(next)) return { error: `the ${collection} could not be read` }
+    cursor = next
+  }
+  return { listed, docs }
+}
 async function refuseOpenRows($: EngineInterface, url: string): Promise<string | undefined> {
   try {
-    const all: Doc[] = []
-    let cursor: string | undefined
-    for (let page = 0; ; page++) {
-      if (page === CLEAR_PAGES) return 'too many rows'
-      const q = await artifactData($, url, { action: 'list', collection: 'answers', query: { limit: CLEAR_PAGE, ...(cursor !== undefined ? { cursor } : {}) } })
-      if (q.error) return q.error
-      const readResult = asObject(q.result.db_read)
-      const structured = readResult.docs
-      if (!Array.isArray(structured)) return 'the answers could not be read'
-      const docs = dbDocs(q)
-      if (docs.length !== structured.length) return 'some answer rows could not be read'
-      all.push(...docs)
-      const next = readResult.next_cursor ?? q.result.next_cursor
-      if (next === undefined || next === null || next === '') break
-      if (!filled(next)) return 'the answers could not be read'
-      cursor = next
-    }
-    for (const d of all) {
+    const got = await listAll($, url, 'answers')
+    if ('error' in got) return got.error
+    if (got.docs.length !== got.listed.length) return 'some answer rows could not be read'
+    for (const d of got.docs) {
       if (d.data.result !== undefined || typeof d.data.createdAt !== 'number') continue
       if (d.version === undefined) return 'an answer row has no version'
       const w = await writeRow($, url, d.id, d.version, { result: 'refused', reason: PAGE_CHANGED, resultAt: await $.clock.now() })
@@ -432,9 +442,24 @@ export async function phoneSetup($: EngineInterface, url: unknown): Promise<stri
   // nothing is stored. The very first acceptance has no pin to move and no rows from an earlier page: best effort.
   const prev = asObject(await $.store.get('phone.page'))
   const moved = prev.sha !== verdict.hash || prev.ver !== verdict.ver || prev.url !== u
+  // A moved pin also rejects every phone key the page database holds, whatever its state: a changed page runs in the
+  // phone's origin and can store a key of its own there and leave a pairing request for it. When the keys can't be
+  // listed, nothing is stored (the very first acceptance has no pin to move: best effort).
+  let rejecting: { id: string; version: number | undefined; marked: boolean }[] = []
   if (moved) {
     const why = await refuseOpenRows($, u)
     if (why !== undefined && filled(prev.sha)) return `Couldn't clear the phone's pending answers (${oneLine(why)}): call phone_setup again.`
+    const got = await listAll($, u, 'devices').catch(err => ({ error: errText(err) }))
+    if ('error' in got) {
+      if (filled(prev.sha)) return `Couldn't reject the old phone keys (${oneLine(got.error)}): call phone_setup again.`
+    } else {
+      const readable = new Map(got.docs.map(d => [d.id, d.data]))
+      rejecting = got.listed.map(d => ({ ...d, marked: asObject(readable.get(d.id)).state === 'rejected' }))
+      if (rejecting.length > 0) {
+        const known = storedRejected(await $.store.get('phone.rejected'))
+        await $.store.set('phone.rejected', [...new Set([...known, ...rejecting.map(d => d.id)])])
+      }
+    }
   }
   // An existing pin that moves unpairs every phone: what a phone signed while the page was another is not taken later
   // (the payload's time is the signer's own), and a key paired through the old page is not trusted on the new one.
@@ -449,8 +474,20 @@ export async function phoneSetup($: EngineInterface, url: unknown): Promise<stri
   await patch($, { url: u, error: null, ...(unpaired ? { devices: [], pairing: [] } : {}) })
   await phoneMirror($)
   const v = await read($, phone)
+  // The documents are told last and never block the move: the sweep sends `rejected` again to any that lost it.
+  const now = await $.clock.now()
+  let markError: string | undefined
+  for (const d of rejecting) {
+    if (d.marked) continue
+    const err = await markDoc($, u, d.id, 'rejected', d.version, now)
+    markError ??= err
+  }
+  if (markError) await patch($, { error: `${DEV_ERR}: ${markError}` })
   if (v.error === 'no project root: nothing mirrored') {
     return 'Phone inbox set, but this folder has no project root, so nothing is mirrored yet: run it from the coordinator\'s project folder.'
+  }
+  if (rejecting.length > 0) {
+    return `Phone inbox set. The page changed, so every phone pairs again: open ${u} on the phone (close and reopen it if it is open), tap Pair again, and approve its new code in the pane.`
   }
   return `Phone inbox set: open ${u} on your phone, tap Pair this phone, and approve its code in the pane.`
 }
@@ -472,6 +509,13 @@ const storedDevices = (v: unknown): Record<string, Device> => {
   return out
 }
 const storedRejected = (v: unknown): string[] => (Array.isArray(v) ? v.filter(str) : [])
+// The paired devices that are trusted: a rejected fp never is, even when a Pair or Unpair press racing phone_setup
+// wrote it back into the paired list.
+async function trustedDevices($: EngineInterface): Promise<Record<string, Device>> {
+  const paired = storedDevices(await $.store.get('phone.devices'))
+  for (const fp of storedRejected(await $.store.get('phone.rejected'))) delete paired[fp]
+  return paired
+}
 const deviceViews = (d: Record<string, Device>): PhoneView['devices'] =>
   Object.entries(d).sort((a, b) => a[1].pairedAt - b[1].pairedAt).map(([fp, x]) => ({ fp, label: x.label, code: x.code }))
 // The documents behind the pairing rows (their JWK and version), as the last sweep read them.
@@ -501,8 +545,8 @@ async function sweepDevices($: EngineInterface, url: string, gate: () => Promise
     return `${DEV_ERR}: ${q.error}`
   }
   const now = await $.clock.now()
-  const paired = storedDevices(await $.store.get('phone.devices'))
   const rejected = storedRejected(await $.store.get('phone.rejected'))
+  const paired = await trustedDevices($)
   const rows: PhoneView['pairing'] = []
   const docs = new Map<string, { jwk: Jwk; version: number | undefined }>()
   const heals: Promise<string | undefined>[] = []
@@ -515,12 +559,12 @@ async function sweepDevices($: EngineInterface, url: string, gate: () => Promise
     if (!str(id) || !jwk) continue
     const { fp, code } = await thumbprint(jwk) // never the doc's own idea of its fp
     if (fp !== id) continue
-    if (Object.prototype.hasOwnProperty.call(paired, fp)) {
-      if (data.state !== 'paired') heals.push(markDoc($, url, fp, 'paired', ver, now))
-      continue
-    }
     if (rejected.includes(fp)) {
       if (data.state !== 'rejected') heals.push(markDoc($, url, fp, 'rejected', ver, now))
+      continue
+    }
+    if (Object.prototype.hasOwnProperty.call(paired, fp)) {
+      if (data.state !== 'paired') heals.push(markDoc($, url, fp, 'paired', ver, now))
       continue
     }
     const at = data.createdAt
@@ -661,7 +705,7 @@ async function sweepAnswers($: EngineInterface, url: string, gate: () => Promise
       const row = parseAnswerRow(id, ver, data)
       if (!row) { await refuse(id, ver, 'malformed answer'); continue }
       // Read again for each row: a phone unpaired during this sweep gets no further answer accepted.
-      const devices = storedDevices(await $.store.get('phone.devices'))
+      const devices = await trustedDevices($)
       if (!hasOwn(devices, row.device)) { await refuse(id, ver, 'unpaired device'); continue }
       const verdict = await runNode($, devices[row.device]!.jwk, row.payload, row.sig)
       if (typeof verdict === 'object') {
@@ -797,7 +841,12 @@ export async function phonePair($: EngineInterface, fp: string): Promise<void> {
     const t = await thumbprint(doc.jwk)
     if (t.fp !== fp) return
     const now = await $.clock.now()
-    const paired = storedDevices(await $.store.get('phone.devices'))
+    // Read again, right before the write: a fp rejected meanwhile (phone_setup, Reject) is never paired.
+    if (storedRejected(await $.store.get('phone.rejected')).includes(fp)) {
+      await update($, phone, v => ({ ...v, pairing: v.pairing.filter(r => r.fp !== fp) }))
+      return
+    }
+    const paired = await trustedDevices($)
     paired[fp] = { jwk: doc.jwk, label: row.label, code: t.code, pairedAt: now }
     await $.store.set('phone.devices', paired)
     await update($, phone, v => ({ ...v, pairing: v.pairing.filter(r => r.fp !== fp), devices: deviceViews(paired) }))
@@ -828,7 +877,7 @@ export async function phoneReject($: EngineInterface, fp: string): Promise<void>
 
 export async function phoneUnpair($: EngineInterface, fp: string): Promise<void> {
   try {
-    const paired = storedDevices(await $.store.get('phone.devices'))
+    const paired = await trustedDevices($)
     delete paired[fp]
     await $.store.set('phone.devices', paired)
     await update($, phone, v => ({ ...v, devices: v.devices.filter(d => d.fp !== fp) }))

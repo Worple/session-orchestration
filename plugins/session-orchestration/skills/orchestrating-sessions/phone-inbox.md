@@ -19,9 +19,10 @@ click.
   (Artifact tool with `url`) only if it refuses, then call it again. Any later publish to that URL, even an identical
   one, counts as a changed page until you call `phone_setup` again: the phone's answers and pairing are blocked
   (feature doc, "The page check"), and the pane's Phone line says to republish and call `phone_setup` again. When
-  `phone_setup` accepts a new version or URL it unpairs every phone: tell the user each phone has to pair again
-  (and to close the phone page and open it again). If `phone_setup` says `Couldn't read the page …` check
-  the URL; if it says `Couldn't clear the phone's pending answers …` call it again.
+  `phone_setup` accepts a new version or URL it rejects every phone key: tell the user each phone shows Pair again, to
+  tap it and approve the new code in the pane (and to close the phone page and open it again). If `phone_setup` says
+  `Couldn't read the page …` check the URL; if it says `Couldn't clear the phone's pending answers …` or `Couldn't
+  reject the old phone keys …` call it again.
 - **When the user says they answered on the phone**, call `phone_answers`. It returns at once with
   `Phone: reading the answers now. …` and the passing answers arrive as prompts once your turn ends. The sweep runs on the pane's timer, so with no pane open it refuses: `phone_answers: open the
   coordinator pane first (open_pane): its timer is what sweeps.` Open the pane, then call it again. The counts are
